@@ -76,6 +76,8 @@ typedef struct
     int retimedHz;               // nonzero while the UI output is retimed for this file
     int fps;                     // measured decoded frames/sec, updated once a second
     uint32_t durationOverrideMs; // nonzero: report this instead of the demuxer's duration
+    uint32_t timeBaseMs;         // movie-timeline position of the file's first byte
+    int voX, voY, voW, voH;      // where the picture lands on the output
 } PlayContext_t;
 
 static int play_start(PlayContext_t *playCtx) {
@@ -119,7 +121,21 @@ static int play_stop(PlayContext_t *playCtx) {
 static int play_seekto(PlayContext_t *playCtx, int seekTime) {
     int ret;
 
-    ret = awdmx_seekTo(playCtx->dmx, seekTime);
+    // The seek target is where playback is meant to be from now on. Recording
+    // it as the last good position matters when seeking past the end of a
+    // still-downloading file: the decoder produces nothing there, so without
+    // this the EOF recovery would resume at the pre-seek position and undo
+    // the seek.
+    if (seekTime >= 0) {
+        playCtx->lastGoodMs = seekTime;
+    }
+
+    // Callers speak the movie's timeline; the demuxer only knows this file
+    int fileTime = seekTime - (int)playCtx->timeBaseMs;
+    if (fileTime < 0) {
+        fileTime = 0;
+    }
+    ret = awdmx_seekTo(playCtx->dmx, fileTime);
 
     if (ret == SUCCESS) {
         ret = adec2ao_seekTo(playCtx->aa);
@@ -181,6 +197,7 @@ void *thread_media(void *params) {
         if (!vdec2vo_isEOF(playCtx->vv)) {
             vdec2vo_currentMediaTime(playCtx->vv, &playCtx->playingTime);
             if (playCtx->playingTime > 0) {
+                playCtx->playingTime += (int)playCtx->timeBaseMs;
                 playCtx->lastGoodMs = playCtx->playingTime;
             }
         } else {
@@ -344,8 +361,41 @@ media_t *media_instantiate(char *filename, notify_cb_t notify) {
         vvParams.vdec.width = playCtx->dmx->width;
         vvParams.vdec.height = playCtx->dmx->height;
 
-        vvParams.vo.width = voWidth;
-        vvParams.vo.height = voHeight;
+        // Letterbox rather than stretch. The display rect used to be the whole
+        // output regardless of the file, so anything that is not 16:9 came out
+        // distorted - a 2.40:1 scope film arrives as 1920x804 and was being
+        // pulled to 1920x1080. Fit the frame inside the output instead and
+        // centre it, leaving the unused bands black.
+        int fitW = voWidth;
+        int fitH = voHeight;
+        int const srcW = playCtx->dmx->width;
+        int const srcH = playCtx->dmx->height;
+        if (srcW > 0 && srcH > 0) {
+            if ((long long)srcW * voHeight > (long long)voWidth * srcH) {
+                fitH = (int)(((long long)voWidth * srcH + srcW / 2) / srcW); // wider: bars top/bottom
+            } else {
+                fitW = (int)(((long long)voHeight * srcW + srcH / 2) / srcH); // taller: bars at the sides
+            }
+            fitW &= ~1; // odd sizes upset the scaler on a YUV420 plane
+            fitH &= ~1;
+            if (fitW <= 0 || fitW > voWidth) {
+                fitW = voWidth;
+            }
+            if (fitH <= 0 || fitH > voHeight) {
+                fitH = voHeight;
+            }
+            LOGI("playback: %dx%d source -> %dx%d at %d,%d", srcW, srcH, fitW, fitH,
+                 (voWidth - fitW) / 2, (voHeight - fitH) / 2);
+        }
+
+        vvParams.vo.width = fitW;
+        vvParams.vo.height = fitH;
+        vvParams.vo.x = (voWidth - fitW) / 2;
+        vvParams.vo.y = (voHeight - fitH) / 2;
+        playCtx->voX = vvParams.vo.x;
+        playCtx->voY = vvParams.vo.y;
+        playCtx->voW = fitW;
+        playCtx->voH = fitH;
         vvParams.vo.intfType = VO_intfTYPE;
         vvParams.vo.intfSync = VO_intfSYNC;
         vvParams.vo.uiChn = VO_uiCHN;
@@ -407,6 +457,35 @@ int media_retimed_hz(media_t *media) {
 // flags and AW_MPI_DEMUX_Seek re-drives the demuxer against the file, which
 // has grown since it stopped. Far cheaper than rebuilding the pipeline, and
 // the decoder and video output never leave their configured state.
+void media_display_rect(media_t *media, int *x, int *y, int *w, int *h) {
+    if (!media)
+        return;
+    PlayContext_t *playCtx = (PlayContext_t *)media->context;
+    if (x)
+        *x = playCtx->voX;
+    if (y)
+        *y = playCtx->voY;
+    if (w)
+        *w = playCtx->voW;
+    if (h)
+        *h = playCtx->voH;
+}
+
+bool media_on_media_thread(media_t *media) {
+    return media && pthread_equal(pthread_self(), media->pid);
+}
+
+void media_pause_playback(media_t *media) {
+    if (!media)
+        return;
+    PlayContext_t *playCtx = (PlayContext_t *)media->context;
+    pthread_mutex_lock(&playCtx->mutex);
+    if (!(playCtx->state & PLAY_statPAUSED)) {
+        play_pause(playCtx);
+    }
+    pthread_mutex_unlock(&playCtx->mutex);
+}
+
 bool media_resume_at(media_t *media, uint32_t ms) {
     if (!media)
         return false;
@@ -424,6 +503,22 @@ bool media_resume_at(media_t *media, uint32_t ms) {
 
     hwlog("media: resume at %ums ret=%d", ms, ret);
     return ret == SUCCESS;
+}
+
+uint32_t media_known_duration_ms(media_t *media) {
+    if (!media)
+        return 0;
+    PlayContext_t *playCtx = (PlayContext_t *)media->context;
+    return playCtx->dmx ? playCtx->timeBaseMs + playCtx->dmx->msDuration : 0;
+}
+
+long media_bytes_per_ms(media_t *media) {
+    if (!media)
+        return 0;
+    PlayContext_t *playCtx = (PlayContext_t *)media->context;
+    if (!playCtx->dmx || playCtx->dmx->msDuration == 0)
+        return 0;
+    return (long)(playCtx->dmx->openSize / playCtx->dmx->msDuration);
 }
 
 bool media_completed(media_t *media) {
@@ -445,6 +540,16 @@ uint32_t media_position(media_t *media) {
     int const ms = playCtx->lastGoodMs;
     pthread_mutex_unlock(&playCtx->mutex);
     return ms > 0 ? (uint32_t)ms : 0;
+}
+
+void media_set_time_base(media_t *media, uint32_t ms) {
+    if (!media)
+        return;
+    PlayContext_t *playCtx = (PlayContext_t *)media->context;
+    pthread_mutex_lock(&playCtx->mutex);
+    playCtx->timeBaseMs = ms;
+    playCtx->lastGoodMs = (int)ms;
+    pthread_mutex_unlock(&playCtx->mutex);
 }
 
 void media_override_duration(media_t *media, uint32_t ms) {

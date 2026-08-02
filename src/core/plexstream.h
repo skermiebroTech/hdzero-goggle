@@ -17,16 +17,6 @@ extern "C" {
 
 #define PLEXSTREAM_FILE "/mnt/extsd/plexcache/stream.ts"
 
-// The platform demuxer ends playback when its read position reaches the byte
-// count the file had at open, so a stream that is still downloading stops
-// early. Giving it a file that is already large sidesteps that entirely.
-//
-// The card is FAT32, which has no sparse files: these bytes are really
-// written, at ~42ms/MB measured on the goggle's card. So the file is
-// allocated once and then reused for every later stream rather than being
-// deleted and recreated per movie.
-#define PLEXSTREAM_PREALLOC_BYTES (512LL * 1024 * 1024)
-
 /**
  * Start a session for a movie at the given offset. Spawns the download
  * thread and returns immediately; progress is read via plexstream_bytes().
@@ -35,10 +25,14 @@ bool plexstream_begin(const plex_movie_t *movie, int offset_s, int max_kbps);
 
 long plexstream_bytes(void);
 
-// True while the stream file is being allocated and no bytes are flowing yet.
-// Download-rate accounting has to skip this window or it reads as a stalled
-// server (a one-off ~20s on a fresh card).
-bool plexstream_preparing(void);
+// Audio format the stream will carry, from the server's own description of
+// the item. Either value is 0 when unknown (Plex backend, or the lookup
+// failed), in which case the player keeps its built-in defaults.
+void plexstream_audio_format(int *sample_rate, int *channels);
+
+// Where this stream's first byte sits on the movie's timeline. Nonzero after
+// a seek beyond the buffer restarts the download further in.
+uint32_t plexstream_offset_ms(void);
 
 // Exact runtime the server reported for the streaming item, or 0 if it did
 // not (Plex backend, or the PlaybackInfo call failed) - fall back to the

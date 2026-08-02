@@ -678,12 +678,7 @@ int plex_stream_download(const char *path, const char *dest_file, plex_stream_st
         return state->result;
     }
 
-    // Overwrite from the front rather than truncating, so a preallocated
-    // stream file keeps its size (see plexstream.h).
-    FILE *out = fopen(dest_file, "r+b");
-    if (!out) {
-        out = fopen(dest_file, "wb");
-    }
+    FILE *out = fopen(dest_file, "wb");
     if (!out) {
         close(fd);
         state->done = true;

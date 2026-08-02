@@ -21,6 +21,7 @@
 #include "core/settings.h"
 #include "core/wifi.h"
 #include "lang/language.h"
+#include "player/awdmx.h"
 #include "player/media.h"
 #include "ui/page_common.h"
 #include "ui/ui_keyboard.h"
@@ -93,7 +94,15 @@ static int plex_quality(void) {
 // Recoveries from a premature EOF that fail to advance playback at all. Each
 // one waits for the download to grow first, so this is a real ceiling on a
 // stream the player cannot make progress through, not a busy loop.
-#define PLEX_RECOVER_MAX_TRIES 12
+// Buffer model. Lead is downloaded-but-unwatched content, in ms of runtime.
+#define PLEX_LEAD_UNKNOWN   INT32_MIN     // bitrate not measured yet
+#define PLEX_MIN_LEAD_MS    3000          // below this, hold and rebuffer
+#define PLEX_RESUME_LEAD_MS 12000         // and do not resume until this much is ahead
+#define PLEX_START_LEAD_MS  15000         // pre-roll before playback starts at all
+#define PLEX_RESTART_GAP_MS 20000         // a seek this far past the buffer restarts the stream
+// How far the download must be past a resume point before playing from it.
+// Resuming right at the frontier just walks into the same half-written packet.
+#define PLEX_SEEK_LEAD_MS 8000
 // Window to confirm signing out of a server, in ms
 #define PLEX_FORGET_CONFIRM_MS 5000
 
@@ -197,10 +206,8 @@ typedef struct {
     uint32_t buf_last_ms;
     long buf_rate;        // bytes/sec over the last sample window
     uint32_t buf_slow_ms;  // time spent below the playable-rate floor
+    bool rebuffering;         // playback held while the download catches up
     uint32_t forget_armed_ms; // first half of the two-step sign-out, 0 = not armed
-    uint32_t reopen_at_ms;    // furthest position a premature-EOF recovery has run from
-    long recover_bytes;    // download frontier at the last recovery attempt
-    int recover_tries;     // consecutive recoveries that have not advanced playback
 
     // Widgets
     lv_obj_t *header;
@@ -975,11 +982,19 @@ static void plex_launch_player(void) {
     hwlog("plex: launch item=%s bytes=%ld tier=%d",
           m->rating_key, plexstream_bytes(), g_plex.stream_tier);
     g_plex.playing = true;
-    g_plex.reopen_at_ms = 0;
-    g_plex.recover_bytes = 0;
-    g_plex.recover_tries = 0;
+    g_plex.rebuffering = false;
+    // A still-downloading TS parses with no audio format, so the demuxer would
+    // otherwise fall back to a guess. The server told us what the track is.
+    int audio_rate = 0, audio_channels = 0;
+    plexstream_audio_format(&audio_rate, &audio_channels);
+    awdmx_set_audio_defaults(audio_rate, audio_channels);
+
     app_state_push(APP_STATE_PLAYBACK);
     mplayer_file(PLEXSTREAM_FILE);
+    // The file may be a window onto the middle of the movie (a seek past the
+    // buffer restarts the download further in), so tell the player where its
+    // first byte sits before anything reads a position back.
+    media_set_time_base(media, plexstream_offset_ms());
     // The growing TS misreports its length; show the movie's real runtime
     media_override_duration(media, plex_runtime_ms());
 }
@@ -991,65 +1006,150 @@ static void plex_end_playback(void) {
     plex_state_browse();
 }
 
-// The platform demuxer fixes a file's duration from its size at open, so a
-// stream that is still downloading "ends" long before the movie does (8 MB
-// was reported as 35 s). Rebuild the pipeline against the bigger file and
-// carry on from where the picture stopped.
-//
-// Each reopen sees a much larger file than the last (the download outruns
-// playback several times over), so the duration grows geometrically and a
-// whole movie needs only a few of these.
-static void plex_handle_playback_end(void) {
-    uint32_t const runtime_ms = plex_runtime_ms();
-    uint32_t const pos = media_position(media);
+// How much of the movie the downloaded file actually reaches. The demuxer
+// measures a real bytes-per-ms of content when it opens the file, which turns
+// the byte count into a position on the movie's timeline. 0 = not known yet.
+static uint32_t plex_playable_ms(void) {
+    long const bytes_per_ms = media_bytes_per_ms(media);
+    if (bytes_per_ms <= 0) {
+        return 0;
+    }
+    return plexstream_offset_ms() + (uint32_t)(plexstream_bytes() / bytes_per_ms);
+}
 
-    // Genuinely finished: within a whisker of the real runtime.
-    if (runtime_ms > 0 && pos + 5000 >= runtime_ms) {
-        hwlog("plex: playback ended at %ums of %ums", pos, runtime_ms);
+// Content downloaded but not yet watched. This is the buffer level everything
+// below is gated on.
+static int plex_lead_ms(uint32_t pos) {
+    uint32_t const playable = plex_playable_ms();
+    if (playable == 0) {
+        return PLEX_LEAD_UNKNOWN;
+    }
+    return (int)playable - (int)pos;
+}
+
+static bool plex_stream_finished(void) {
+    return plexstream_complete() || plexstream_failed();
+}
+
+// Restart the download further into the movie. A seek past the buffer would
+// otherwise wait for the whole gap to download - minutes on a server that
+// transcodes slower than realtime - when the server can simply start there.
+static void plex_restart_stream_at(uint32_t target_ms) {
+    plex_movie_t *m = &g_plex.movies[g_plex.cur_sel];
+    hwlog("plex: restarting stream at %ums", target_ms);
+
+    mplayer_exit();
+    g_plex.playing = false;
+    plexstream_stop();
+
+    if (!plexstream_begin(m, (int)(target_ms / 1000), plex_quality_kbps[g_plex.stream_tier])) {
+        plex_state_error(_lang("Could not restart the stream at that position."));
+        return;
+    }
+    g_plex.buf_last_bytes = 0;
+    g_plex.buf_last_ms = lv_tick_get();
+    g_plex.buf_rate = -1;
+    g_plex.buf_slow_ms = 0;
+    plex_enter_state_common();
+    g_plex.state = PLEX_ST_BUFFERING;
+    plex_show_status(_lang("Buffering..."));
+}
+
+// Playback has run out of buffered content. Hold the picture rather than let
+// the demuxer walk into the half-written packet at the frontier, and come
+// back when there is enough ahead to be worth restarting for.
+static void plex_rebuffer_tick(uint32_t pos) {
+    int const lead = plex_lead_ms(pos);
+
+    if (plex_stream_finished() && lead <= 0) {
+        hwlog("plex: stream finished at %ums, ending", pos);
         plex_end_playback();
         return;
     }
-
-    // The demuxer ends the file when its prefetch reaches a PES packet that
-    // the download has only half written ("PES packet does not carry enough
-    // data" from the TS parser). Recovering before more of the stream has
-    // landed just walks into the same truncated packet, so wait for the
-    // frontier to move first. This can happen before the first frame is
-    // shown, so position 0 is a normal starting point, not a failure.
-    long const bytes = plexstream_bytes();
-    if (bytes <= g_plex.recover_bytes) {
-        if (plexstream_failed() || plexstream_complete()) {
-            hwlog("plex: no more data at %ums of %ums, ending", pos, runtime_ms);
-            plex_end_playback();
-        }
-        return; // still downloading - let the frontier advance
-    }
-    g_plex.recover_bytes = bytes;
-
-    if (pos > g_plex.reopen_at_ms) {
-        g_plex.reopen_at_ms = pos;
-        g_plex.recover_tries = 0;
-    }
-    if (++g_plex.recover_tries > PLEX_RECOVER_MAX_TRIES) {
-        hwlog("plex: stuck at %ums of %ums after %d tries, ending",
-              pos, runtime_ms, g_plex.recover_tries - 1);
-        plex_end_playback();
-        return;
+    if (lead != PLEX_LEAD_UNKNOWN && lead < PLEX_RESUME_LEAD_MS) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "%s %ds", _lang("Buffering"), lead > 0 ? lead / 1000 : 0);
+        mplayer_set_status(buf);
+        return; // still short - keep holding
     }
 
-    // Seek to the exact stop position. Keyframe alignment lands within a
-    // second or two either side of it - measured on device, biasing the
-    // request forward to compensate only made it overshoot the next
-    // keyframe and skip 6-25s of the movie.
-    if (g_plex.recover_tries == 1 && media_resume_at(media, pos)) {
-        return; // cheap in-place resume: no teardown, no black frame
+    // Enough ahead to play again. The demuxer only knows the file as it was at
+    // open, so reopening is what lets it see the content that has arrived.
+    mplayer_set_status(NULL);
+    g_plex.rebuffering = false;
+    if (pos + PLEX_SEEK_LEAD_MS < media_known_duration_ms(media) && media_resume_at(media, pos)) {
+        return; // within what the demuxer already knows: no rebuild needed
     }
-
-    // In-place resume did not take; rebuild the pipeline. Costs a ~1s black
-    // frame but is known to work.
-    hwlog("plex: rebuilding at %ums (try %d)", pos, g_plex.recover_tries);
+    hwlog("plex: reopening at %ums (lead %dms)", pos, lead);
     mplayer_reopen_at(pos);
-    media_override_duration(media, runtime_ms);
+    media_set_time_base(media, plexstream_offset_ms());
+    media_override_duration(media, plex_runtime_ms());
+}
+
+// Called every poll tick while a movie plays.
+static void plex_playback_tick(void) {
+    // The media thread drives LVGL timers through its notify callback, so this
+    // can be running on it. Anything below that rebuilds the player would join
+    // that thread from itself and deadlock - leave it to the next tick, which
+    // the main loop will service.
+    if (media_on_media_thread(media)) {
+        return;
+    }
+
+    uint32_t const pos = media_position(media);
+    uint32_t const runtime_ms = plex_runtime_ms();
+
+    if (runtime_ms > 0 && pos + 5000 >= runtime_ms) {
+        hwlog("plex: reached the end at %ums of %ums", pos, runtime_ms);
+        plex_end_playback();
+        return;
+    }
+
+    if (g_plex.rebuffering) {
+        plex_rebuffer_tick(pos);
+        return;
+    }
+
+    // A seek can land anywhere, including past everything downloaded. Close
+    // enough and it is worth waiting; far ahead and it is quicker to ask the
+    // server to start there.
+    int const lead = plex_lead_ms(pos);
+    if (lead != PLEX_LEAD_UNKNOWN && lead < -PLEX_RESTART_GAP_MS && !plex_stream_finished()) {
+        plex_restart_stream_at(pos);
+        return;
+    }
+
+    // Drop into rebuffering before the demuxer hits the frontier, not after:
+    // once it has reported EOF the pipeline has already stopped.
+    bool const starved = lead != PLEX_LEAD_UNKNOWN && lead < PLEX_MIN_LEAD_MS;
+    bool const ended_early = media_completed(media);
+    if ((starved || ended_early) && !plex_stream_finished()) {
+        hwlog("plex: holding at %ums (lead %dms, %s)", pos, lead,
+              ended_early ? "demuxer ended" : "buffer low");
+        g_plex.rebuffering = true;
+        if (!ended_early) {
+            media_pause_playback(media);
+        }
+        return;
+    }
+
+    // The demuxer's view of the file goes stale as the download grows; reopen
+    // before playback reaches the end of what it knows.
+    uint32_t const known = media_known_duration_ms(media);
+    if (known > 0 && pos + PLEX_SEEK_LEAD_MS >= known && !media_completed(media)) {
+        uint32_t const playable = plex_playable_ms();
+        if (playable > known + PLEX_SEEK_LEAD_MS) {
+            hwlog("plex: extending known %ums -> playable %ums at %ums", known, playable, pos);
+            mplayer_reopen_at(pos);
+            media_set_time_base(media, plexstream_offset_ms());
+            media_override_duration(media, plex_runtime_ms());
+        }
+    }
+
+    if (media_completed(media) && plex_stream_finished()) {
+        hwlog("plex: playback complete at %ums", pos);
+        plex_end_playback();
+    }
 }
 
 /**
@@ -1063,17 +1163,7 @@ static void plex_timer_cb(lv_timer_t *timer) {
     // top of the live decode - double media_init wedged the whole device
     // (seen in field hwlogs as three launches in 1.5 s, then a freeze).
     if (g_plex.playing) {
-        // The preallocated stream file is longer than the movie, so playback
-        // has to be stopped on the known runtime - past that point the file
-        // holds whatever the previous stream left behind.
-        uint32_t const runtime_ms = plex_runtime_ms();
-        if (runtime_ms > 0 && media_position(media) >= runtime_ms) {
-            hwlog("plex: reached runtime %ums, ending playback", runtime_ms);
-            plex_end_playback();
-        } else if (media_completed(media)) {
-            // Demuxer called the end of a file that is still downloading.
-            plex_handle_playback_end();
-        }
+        plex_playback_tick();
         return;
     }
 
@@ -1260,16 +1350,6 @@ static void plex_timer_cb(lv_timer_t *timer) {
         }
         long bytes = plexstream_bytes();
 
-        // No bytes flow while the card is being prepared; charging that time
-        // to the server would trip the slow-stream tier step-down below.
-        if (plexstream_preparing()) {
-            g_plex.buf_last_ms = lv_tick_get();
-            g_plex.buf_last_bytes = 0;
-            g_plex.buf_slow_ms = 0;
-            plex_show_status(_lang("Preparing the SD card for streaming...\nThis happens once."));
-            return;
-        }
-
         // Sample the download rate every ~2 s so a struggling server is
         // visible instead of a silently frozen byte count
         uint32_t now = lv_tick_get();
@@ -1303,13 +1383,17 @@ static void plex_timer_cb(lv_timer_t *timer) {
         // plays eats into the buffer, so the lead has to grow in proportion
         // to how far behind it is - measured on a 4K HEVC source, the encode
         // needs a few seconds to reach full speed and then stays ahead.
+        // Pre-roll is a lead in content time, not a byte count: the same 8MB is
+        // 5s at one tier and 25s at another. The real bytes-per-ms is not known
+        // until the demuxer opens the file, so estimate it from the tier the
+        // server was asked for - it caps the bitrate, so this errs long.
         long const need_bps = (long)plex_quality_kbps[g_plex.stream_tier] * 1000 / 8;
-        long required = PLEX_BUFFER_START;
-        if (g_plex.buf_rate > 0 && g_plex.buf_rate < need_bps) {
-            required = PLEX_BUFFER_START * (need_bps / g_plex.buf_rate + 1);
-            if (required > PLEX_BUFFER_MAX) {
-                required = PLEX_BUFFER_MAX;
-            }
+        long required = PLEX_START_LEAD_MS * need_bps / 1000;
+        if (required < PLEX_BUFFER_START) {
+            required = PLEX_BUFFER_START;
+        }
+        if (required > PLEX_BUFFER_MAX) {
+            required = PLEX_BUFFER_MAX;
         }
         if (bytes >= required || (bytes > 0 && plexstream_complete())) {
             hwlog("plex: buffered %ldMB (needed %ldMB, rate %ldKB/s) - starting",

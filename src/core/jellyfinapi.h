@@ -40,6 +40,15 @@ int jf_quickconnect_poll(const char *secret);
 /** Adopt token (line 1) and optional host[:port] (line 2) from /mnt/extsd/jellyfintoken.txt. */
 bool jf_token_from_sdcard(void);
 
+// What the server says about the item's audio, from PlaybackInfo. Used to
+// decide whether the track can be sent as-is, and to tell the decoder what
+// format to expect - the demuxer cannot read it out of a partial file.
+typedef struct {
+    char codec[16];  // "aac", "eac3", ...
+    int channels;    // source channel count
+    int sample_rate; // Hz, 0 if the server did not say
+} jf_audio_info_t;
+
 /**
  * Open a playback session (POST /Items/{id}/PlaybackInfo) before streaming.
  * Fills play_session with the id the SERVER issues - progress reports quoting
@@ -48,11 +57,11 @@ bool jf_token_from_sdcard(void);
  * success; the caller can fall back to a local id and the rounded runtime.
  */
 int jf_playback_info(const char *item_id, int max_kbps, char *play_session, int session_size,
-                     long long *runtime_ms);
+                     long long *runtime_ms, jf_audio_info_t *audio);
 
 /** Build the transcoded-TS stream request path for a movie. */
 void jf_stream_path(char *buf, int size, const plex_movie_t *movie, int offset_s, int max_kbps,
-                    const char *play_session);
+                    const char *play_session, bool allow_audio_copy);
 
 /** Growing-file stream download against the Jellyfin server. */
 int jf_stream_download(const char *path, const char *dest_file, lan_stream_state_t *state);

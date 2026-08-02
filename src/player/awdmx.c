@@ -22,6 +22,14 @@
 
 #include "util/hwlog.h"
 
+static int g_audio_default_rate = AUDIO_defSampleRate;
+static int g_audio_default_channels = AUDIO_defChannels;
+
+void awdmx_set_audio_defaults(int sample_rate, int channels) {
+    g_audio_default_rate = sample_rate > 0 ? sample_rate : AUDIO_defSampleRate;
+    g_audio_default_channels = channels > 0 ? channels : AUDIO_defChannels;
+}
+
 static ERRORTYPE MPPCallbackWrapper(void *cookie, MPP_CHN_S *pChn, MPP_EVENT_TYPE event, void *pEventData) {
     AwdmxContext_t *dmxCtx = (AwdmxContext_t *)cookie;
 
@@ -186,8 +194,9 @@ AwdmxContext_t *awdmx_open(char *sFile, CB_onDmxEof cbOnEof, void *context) {
     dmxCtx->codecType = DemuxMediaInfo.mVideoStreamInfo[nIndex].mCodecType;
     dmxCtx->fpsX1000 = DemuxMediaInfo.mVideoStreamInfo[nIndex].mFrameRate;
     dmxCtx->msDuration = DemuxMediaInfo.mDuration;
+    dmxCtx->openSize = (long long)lseek(dmxCtx->srcFd, 0, SEEK_END);
     hwlog("awdmx: open size=%lld msDuration=%d video=%dx%d codec=%d",
-          (long long)lseek(dmxCtx->srcFd, 0, SEEK_END), dmxCtx->msDuration,
+          dmxCtx->openSize, dmxCtx->msDuration,
           dmxCtx->width, dmxCtx->height, dmxCtx->codecType);
     LOGD("stream info %dx%d @%dmfps", DemuxMediaInfo.mVideoStreamInfo[nIndex].mWidth, DemuxMediaInfo.mVideoStreamInfo[nIndex].mHeight, dmxCtx->fpsX1000);
 
@@ -214,11 +223,11 @@ AwdmxContext_t *awdmx_open(char *sFile, CB_onDmxEof cbOnEof, void *context) {
         // is asked to produce (48kHz stereo AAC); a stream in any other
         // format would play at the wrong rate, which sounds like crackling.
         if (dmxCtx->sampleRate == 0) {
-            hwlog("awdmx: audio params missing, defaulting to %dHz %dch %dbits",
-                  AUDIO_defSampleRate, AUDIO_defChannels, AUDIO_defSampleBits);
-            dmxCtx->channels = AUDIO_defChannels;
+            hwlog("awdmx: audio params missing, using %dHz %dch %dbits",
+                  g_audio_default_rate, g_audio_default_channels, AUDIO_defSampleBits);
+            dmxCtx->channels = g_audio_default_channels;
             dmxCtx->bitsPerSample = AUDIO_defSampleBits;
-            dmxCtx->sampleRate = AUDIO_defSampleRate;
+            dmxCtx->sampleRate = g_audio_default_rate;
             LOGD("stream info filled: %dHz,%dch,%dbits,codec=%d", dmxCtx->sampleRate,
                  dmxCtx->channels,
                  dmxCtx->bitsPerSample,

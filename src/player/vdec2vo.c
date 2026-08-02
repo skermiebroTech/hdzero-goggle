@@ -220,8 +220,8 @@ static ERRORTYPE vdec2vo_createVoChn(Vdec2VoContext_t *vvCtx, Vdec2VoParams_t *c
     // AW_MPI_VO_SetVideoLayerPriority(vvCtx->voLayer, 11);
     AW_MPI_VO_GetVideoLayerAttr(vvCtx->voLayer, &voLayerAttr);
 
-    voLayerAttr.stDispRect.X = 0;
-    voLayerAttr.stDispRect.Y = 0;
+    voLayerAttr.stDispRect.X = config->vo.x;
+    voLayerAttr.stDispRect.Y = config->vo.y;
     voLayerAttr.stDispRect.Width = config->vo.width;   // 720;//1920;
     voLayerAttr.stDispRect.Height = config->vo.height; // 1280;//1080;
     voLayerAttr.enPixFormat = config->pixelFormat;

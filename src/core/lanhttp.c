@@ -345,7 +345,7 @@ int lanhttp_post_file(const char *host, int port, const char *path,
 
 int lanhttp_download(const char *host, int port, const char *path,
                      const char *extra_headers, const char *dest_file,
-                     lan_stream_state_t *state, bool keep_existing) {
+                     lan_stream_state_t *state) {
     state->bytes = 0;
     state->done = false;
     state->result = LANHTTP_ERR_NET;
@@ -402,13 +402,7 @@ int lanhttp_download(const char *host, int port, const char *path,
         return state->result;
     }
 
-    // keep_existing writes from the front without truncating, to preserve a
-    // preallocated stream file (see plexstream.h). Everything else wants a
-    // plain truncating create - a leftover tail would corrupt the result.
-    FILE *out = keep_existing ? fopen(dest_file, "r+b") : NULL;
-    if (!out) {
-        out = fopen(dest_file, "wb");
-    }
+    FILE *out = fopen(dest_file, "wb");
     if (!out) {
         close(fd);
         state->done = true;

@@ -46,6 +46,58 @@ static size_t stars_timestamps_s[MAX_STARS] = {
 };
 static lv_obj_t *play_error_label = NULL;
 
+// Letterbox bars. The player background is deliberately transparent so the
+// video plane shows through the UI layer - which means the area outside a
+// non-16:9 picture shows the raster beneath it, a washed-out grey rather than
+// black. These cover it.
+#define LETTERBOX_BARS 4
+static lv_obj_t *letterbox[LETTERBOX_BARS] = {NULL};
+
+static void letterbox_place(int idx, int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) {
+        if (letterbox[idx]) {
+            lv_obj_add_flag(letterbox[idx], LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
+    if (!letterbox[idx]) {
+        letterbox[idx] = lv_obj_create(lv_scr_act());
+        lv_obj_set_style_bg_color(letterbox[idx], lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(letterbox[idx], LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(letterbox[idx], 0, 0);
+        lv_obj_set_style_radius(letterbox[idx], 0, 0);
+        lv_obj_set_style_pad_all(letterbox[idx], 0, 0);
+        lv_obj_clear_flag(letterbox[idx], LV_OBJ_FLAG_SCROLLABLE);
+    }
+    lv_obj_set_pos(letterbox[idx], x, y);
+    lv_obj_set_size(letterbox[idx], w, h);
+    lv_obj_clear_flag(letterbox[idx], LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_background(letterbox[idx]); // never over the control bar
+}
+
+// Cover everything outside the picture. Called after the pipeline is built,
+// when the fitted rectangle is known.
+static void letterbox_update(void) {
+    int x = 0, y = 0, w = 0, h = 0;
+    media_display_rect(media, &x, &y, &w, &h);
+    if (w <= 0 || h <= 0) {
+        for (int i = 0; i < LETTERBOX_BARS; i++) {
+            letterbox_place(i, 0, 0, 0, 0);
+        }
+        return;
+    }
+    int const sw = UI_MPLAYER_SCR_WIDTH;
+    int const sh = UI_MPLAYER_SCR_HEIGHT;
+    letterbox_place(0, 0, 0, sw, y);                    // above
+    letterbox_place(1, 0, y + h, sw, sh - (y + h));     // below
+    letterbox_place(2, 0, y, x, h);                     // left
+    letterbox_place(3, x + w, y, sw - (x + w), h);      // right
+}
+
+// Rebuffering overlay. Deliberately not the "Bad file" error label: this is a
+// transient wait, and the picture behind it stays put.
+static lv_obj_t *status_label = NULL;
+
 // Display bring-up bench readout (see Display_UI_BenchNext). The label is
 // only readable when the recipe under test actually displays - which is
 // exactly the signal the bench is after.
@@ -351,6 +403,16 @@ static void free_mplayer() {
     }
     lv_obj_del(controller.bar);
     lv_obj_del(controller.bg);
+    for (int i = 0; i < LETTERBOX_BARS; i++) {
+        if (letterbox[i]) {
+            lv_obj_del(letterbox[i]);
+            letterbox[i] = NULL;
+        }
+    }
+    if (status_label) {
+        lv_obj_del(status_label);
+        status_label = NULL;
+    }
     if (dial_mode_hide_timer) {
         lv_timer_del(dial_mode_hide_timer); // must not outlive the label it hides
         dial_mode_hide_timer = NULL;
@@ -587,10 +649,31 @@ void mplayer_file(char *fname) {
         // layout; move the control bar up into the visible window
         lv_obj_set_pos(controller.bar, (1280 - UI_MPLAYER_CB_WIDTH) >> 1, 720 - 160);
     }
+    letterbox_update();
     media_start();
     hwlog("mplayer: media started");
     update_mplayer();
     bar_hide_timer = lv_timer_create(bar_hide_cb, BAR_HIDE_MS, NULL);
+}
+
+void mplayer_set_status(const char *text) {
+    if (!text) {
+        if (status_label) {
+            lv_obj_add_flag(status_label, LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
+    if (!status_label) {
+        status_label = lv_label_create(lv_scr_act());
+        lv_obj_set_style_text_font(status_label, &lv_font_montserrat_26, 0);
+        lv_obj_set_style_text_color(status_label, lv_color_make(255, 255, 255), 0);
+        lv_obj_set_style_bg_color(status_label, lv_color_make(1, 1, 1), 0);
+        lv_obj_set_style_bg_opa(status_label, LV_OPA_70, 0);
+        lv_obj_set_style_pad_all(status_label, 8, 0);
+        lv_obj_center(status_label);
+    }
+    lv_label_set_text(status_label, text);
+    lv_obj_clear_flag(status_label, LV_OBJ_FLAG_HIDDEN);
 }
 
 // Re-open the file the player is already showing and resume at `ms`.
@@ -609,6 +692,14 @@ void mplayer_reopen_at(uint32_t ms) {
     }
 
     hwlog("mplayer: reopen at %ums", ms);
+    // media_exit() joins the media thread, so this must never run on it. The
+    // media thread services LVGL timers from its notify callback, which is a
+    // path into page code that can ask for a reopen - see
+    // media_on_media_thread().
+    if (media_on_media_thread(media)) {
+        LOGE("mplayer: reopen asked for on the media thread, ignoring");
+        return;
+    }
     pthread_mutex_unlock(&lvgl_mutex);
     media_exit(media);
     media = NULL;
@@ -619,6 +710,7 @@ void mplayer_reopen_at(uint32_t ms) {
         LOGE("mplayer: reopen failed");
         return;
     }
+    letterbox_update();
     media_start();
     if (ms > 0) {
         media_seek(ms);
@@ -626,7 +718,7 @@ void mplayer_reopen_at(uint32_t ms) {
     hwlog("mplayer: reopened");
 }
 
-void mplayer_exit() {
+void mplayer_exit(void) {
     if (bar_hide_timer) {
         lv_timer_del(bar_hide_timer);
         bar_hide_timer = NULL;

@@ -1,6 +1,5 @@
 #include "plexstream.h"
 
-#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +20,6 @@ typedef struct {
     pthread_t reporter;
     bool reporter_active;
     bool active;
-    bool preparing; // allocating the stream file; no bytes flow yet
     int backend;
     int offset_s;
     time_t started_at;
@@ -29,41 +27,14 @@ typedef struct {
     char path[768];
     char session[48];    // server-issued PlaySessionId is a 32-char GUID
     long long runtime_ms; // exact runtime from the server, 0 if unknown
+    int audio_rate;       // format the decoder should expect, 0 if unknown
+    int audio_channels;
 } plexstream_t;
 
 static plexstream_t g_stream;
 
-// Make sure the stream file is already at its full size before any of it is
-// downloaded, so the demuxer never sees a short file. Costs a one-off ~20s
-// on a fresh card (FAT32 writes the blocks for real); every later stream
-// finds the file already there and returns immediately.
-static void plexstream_ensure_prealloc(void) {
-    struct stat st;
-    if (stat(PLEXSTREAM_FILE, &st) == 0 && st.st_size >= PLEXSTREAM_PREALLOC_BYTES) {
-        return;
-    }
-
-    int fd = open(PLEXSTREAM_FILE, O_WRONLY | O_CREAT, 0644);
-    if (fd < 0) {
-        LOGE("plexstream: cannot create %s", PLEXSTREAM_FILE);
-        return;
-    }
-    time_t const t0 = time(NULL);
-    if (ftruncate(fd, (off_t)PLEXSTREAM_PREALLOC_BYTES) != 0) {
-        LOGE("plexstream: preallocate failed");
-        close(fd);
-        unlink(PLEXSTREAM_FILE); // a partial file would be worse than none
-        return;
-    }
-    close(fd);
-    hwlog("plex: preallocated %lldMB in %lds", PLEXSTREAM_PREALLOC_BYTES / (1024 * 1024),
-          (long)(time(NULL) - t0));
-}
-
 static void *plexstream_thread(void *arg) {
     (void)arg;
-    plexstream_ensure_prealloc();
-    g_stream.preparing = false;
     if (g_stream.backend == MEDIA_BACKEND_JELLYFIN) {
         jf_stream_download(g_stream.path, PLEXSTREAM_FILE, &g_stream.io);
     } else {
@@ -106,10 +77,11 @@ bool plexstream_begin(const plex_movie_t *movie, int offset_s, int max_kbps) {
         plexstream_stop();
     }
 
-    // The stream file is deliberately not deleted between movies: it is
-    // preallocated once and overwritten from the front each time, which is
-    // what keeps the demuxer from seeing a short file (see plexstream.h).
+    // Start every movie on an empty file. Keeping a preallocated one around
+    // and overwriting it from the front left the previous movie's data past
+    // the download frontier, and seeking into that region played it.
     mkdir("/mnt/extsd/plexcache", 0755);
+    unlink(PLEXSTREAM_FILE);
 
     g_stream.backend = g_setting.plex.backend;
     g_stream.offset_s = offset_s;
@@ -117,16 +89,37 @@ bool plexstream_begin(const plex_movie_t *movie, int offset_s, int max_kbps) {
     snprintf(g_stream.item_id, sizeof(g_stream.item_id), "%s", movie->rating_key);
     snprintf(g_stream.session, sizeof(g_stream.session), "hdzg%08x", (unsigned)time(NULL));
     g_stream.runtime_ms = 0;
+    g_stream.audio_rate = 0;
+    g_stream.audio_channels = 0;
 
     if (g_stream.backend == MEDIA_BACKEND_JELLYFIN) {
         // Prefer the server's own session id and runtime; the locally
         // generated id above stands in if the call fails, which only costs
         // the throttle-avoidance reports and leaves playback working.
+        jf_audio_info_t audio = {0};
         if (jf_playback_info(g_stream.item_id, max_kbps, g_stream.session,
-                             sizeof(g_stream.session), &g_stream.runtime_ms) != PLEX_OK) {
+                             sizeof(g_stream.session), &g_stream.runtime_ms, &audio) != PLEX_OK) {
             LOGE("plexstream: PlaybackInfo failed, using a local session id");
         }
-        jf_stream_path(g_stream.path, sizeof(g_stream.path), movie, offset_s, max_kbps, g_stream.session);
+
+        // Re-encoding a track that is already in the shape we ask for only
+        // costs a generation of quality and server time. Copy it when the
+        // source is stereo (or mono) AAC; anything else - and every surround
+        // or E-AC3 track - still needs the downmix and transcode.
+        bool const copy_audio = strcmp(audio.codec, "aac") == 0 &&
+                                audio.channels > 0 && audio.channels <= 2;
+
+        // The transcoder keeps the source sample rate, and we cap output at
+        // stereo. Telling the decoder this beats the demuxer's guess, which
+        // for a partially downloaded file is no information at all.
+        g_stream.audio_rate = audio.sample_rate;
+        g_stream.audio_channels = audio.channels > 2 ? 2 : audio.channels;
+        if (copy_audio) {
+            LOGI("plexstream: source audio is %dch aac, sending it as-is", audio.channels);
+        }
+
+        jf_stream_path(g_stream.path, sizeof(g_stream.path), movie, offset_s, max_kbps,
+                       g_stream.session, copy_audio);
     } else {
         // Universal transcode to a single continuous MPEG-TS HTTP stream.
         // directStream=1 lets compatible H.264 video pass through as a cheap
@@ -146,7 +139,6 @@ bool plexstream_begin(const plex_movie_t *movie, int offset_s, int max_kbps) {
     }
 
     memset(&g_stream.io, 0, sizeof(g_stream.io));
-    g_stream.preparing = true;
     if (pthread_create(&g_stream.thread, NULL, plexstream_thread, NULL) != 0) {
         LOGE("plexstream: thread create failed");
         return false;
@@ -164,8 +156,17 @@ long plexstream_bytes(void) {
     return g_stream.io.bytes;
 }
 
-bool plexstream_preparing(void) {
-    return g_stream.active && g_stream.preparing;
+void plexstream_audio_format(int *sample_rate, int *channels) {
+    if (sample_rate) {
+        *sample_rate = g_stream.audio_rate;
+    }
+    if (channels) {
+        *channels = g_stream.audio_channels;
+    }
+}
+
+uint32_t plexstream_offset_ms(void) {
+    return (uint32_t)g_stream.offset_s * 1000u;
 }
 
 long long plexstream_runtime_ms(void) {
@@ -205,5 +206,6 @@ void plexstream_stop(void) {
         plex_server_request(path);
     }
 
+    unlink(PLEXSTREAM_FILE);
     LOGI("plexstream: session %s stopped", g_stream.session);
 }

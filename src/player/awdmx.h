@@ -9,6 +9,10 @@ extern "C" {
 
 #define MAX_FILE_PATH_LEN (128)
 
+// The format assumed when the container does not state one. A TS that is
+// still downloading parses with no audio format at all, so for a stream this
+// is what actually configures the decoder - awdmx_set_audio_defaults() lets
+// the caller supply the real numbers instead of relying on these.
 #define AUDIO_defChannels   2
 #define AUDIO_defSampleRate 48000
 #define AUDIO_defSampleBits 16
@@ -23,6 +27,7 @@ typedef struct
     int seekTime;
     bool bEof;
     uint32_t msDuration; // unit: ms
+    long long openSize;  // file size when the demuxer measured msDuration
 
     DEMUX_CHN dmxChn;
     CLOCK_CHN clkChn;
@@ -42,6 +47,9 @@ typedef struct
     CB_onDmxEof cbOnEof;
     void *cbOnEofContext;
 } AwdmxContext_t;
+
+/** Override the assumed audio format for subsequent opens. 0 restores the defaults. */
+void awdmx_set_audio_defaults(int sample_rate, int channels);
 
 AwdmxContext_t *awdmx_open(char *sFile, CB_onDmxEof cbOnEof, void *context);
 void awdmx_close(AwdmxContext_t *dmxCtx);

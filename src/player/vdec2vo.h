@@ -34,6 +34,12 @@ typedef struct
     VO_INTF_SYNC_E intfSync;
     uint16_t width;
     uint16_t height;
+    // Where the picture lands on the output. The layer's display rect is the
+    // only rect available (AW_MPI_VO_SetChnAttr is not exported), so an
+    // anamorphic file is letterboxed by shrinking and offsetting the layer
+    // rather than by a channel-level rect.
+    uint16_t x;
+    uint16_t y;
     uint16_t uiChn;
 } VoParams_t;
 

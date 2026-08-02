@@ -553,7 +553,7 @@ int jf_fetch_poster(const plex_movie_t *movie, int width, int height, char *path
     char tmp[300];
     snprintf(tmp, sizeof(tmp), "%s.part", path_out);
     lan_stream_state_t st = {0};
-    int rc = lanhttp_download(g_setting.jellyfin.host, g_setting.jellyfin.port, path, headers, tmp, &st, false);
+    int rc = lanhttp_download(g_setting.jellyfin.host, g_setting.jellyfin.port, path, headers, tmp, &st);
     if (rc != 0 || st.bytes == 0 || rename(tmp, path_out) != 0) {
         unlink(tmp);
         return PLEX_ERR_NET;
@@ -687,7 +687,7 @@ bool jf_token_from_sdcard(void) {
 // the transcode throttler is driven off those reports), and the exact
 // runtime, which the library listing only carries rounded to whole minutes.
 int jf_playback_info(const char *item_id, int max_kbps, char *play_session, int session_size,
-                     long long *runtime_ms) {
+                     long long *runtime_ms, jf_audio_info_t *audio) {
     char path[256];
     snprintf(path, sizeof(path), "/Items/%s/PlaybackInfo?userId=%s",
              item_id, g_setting.jellyfin.user_id);
@@ -717,22 +717,39 @@ int jf_playback_info(const char *item_id, int max_kbps, char *play_session, int 
 
     bool const got_session = json_str(resp, "PlaySessionId", play_session, session_size);
 
+    const char *src = json_array_first(resp, "MediaSources");
     if (runtime_ms) {
-        const char *src = json_array_first(resp, "MediaSources");
         long long const ticks = src ? json_ll(src, "RunTimeTicks", 0) : 0;
         *runtime_ms = ticks / 10000LL; // 100ns ticks -> ms
+    }
+    if (audio) {
+        memset(audio, 0, sizeof(*audio));
+        for (const char *st = src ? json_array_first(src, "MediaStreams") : NULL; st;
+             st = json_array_next(st)) {
+            char type[16] = "";
+            if (!json_str(st, "Type", type, sizeof(type)) || strcmp(type, "Audio") != 0) {
+                continue;
+            }
+            json_str(st, "Codec", audio->codec, sizeof(audio->codec));
+            audio->channels = (int)json_ll(st, "Channels", 0);
+            audio->sample_rate = (int)json_ll(st, "SampleRate", 0);
+            break; // the first audio track is the one the server will use
+        }
     }
     free(resp);
 
     if (!got_session) {
         return PLEX_ERR_PROTO;
     }
-    LOGI("jellyfin: playback session %s, runtime %lldms", play_session, runtime_ms ? *runtime_ms : 0);
+    LOGI("jellyfin: playback session %s, runtime %lldms, audio %s %dch %dHz",
+         play_session, runtime_ms ? *runtime_ms : 0,
+         audio && audio->codec[0] ? audio->codec : "?",
+         audio ? audio->channels : 0, audio ? audio->sample_rate : 0);
     return PLEX_OK;
 }
 
 void jf_stream_path(char *buf, int size, const plex_movie_t *movie, int offset_s, int max_kbps,
-                    const char *play_session) {
+                    const char *play_session, bool allow_audio_copy) {
     // Continuous transcoded TS over one HTTP response; the token travels
     // as api_key since the download path sends no custom headers.
     // Stream copy must be explicitly DISABLED (Jellyfin defaults it on):
@@ -744,21 +761,25 @@ void jf_stream_path(char *buf, int size, const plex_movie_t *movie, int offset_s
     // proven with (matching the Plex transcode profile): stereo AAC -
     // 5.1 output would be new territory for the audio decoder - <=30 fps,
     // and H.264 high@4.0.
+    // 384k stereo AAC is what the server picks for itself given a normal
+    // device profile; the 192k this used to ask for is audibly thin on a 5.1
+    // downmix and saves nothing worth having beside a multi-Mbps video track.
     snprintf(buf, size,
              "/Videos/%s/stream.ts?VideoCodec=h264&AudioCodec=aac"
-             "&VideoBitrate=%d000&AudioBitrate=192000&MaxWidth=%d"
+             "&VideoBitrate=%d000&AudioBitrate=384000&MaxWidth=%d"
              "&MaxAudioChannels=2&MaxFramerate=30&Profile=high&Level=40"
-             "&AllowVideoStreamCopy=false&AllowAudioStreamCopy=false"
+             "&AllowVideoStreamCopy=false&AllowAudioStreamCopy=%s"
              "&SubtitleMethod=None&StartTimeTicks=%lld&DeviceId=%s"
              "&PlaySessionId=%s&api_key=%s",
              movie->rating_key, max_kbps,
              max_kbps >= 8000 ? 1920 : (max_kbps >= 4000 ? 1280 : 854),
+             allow_audio_copy ? "true" : "false",
              (long long)offset_s * 10000000LL,
              jf_device_id(), play_session, g_setting.jellyfin.token);
 }
 
 int jf_stream_download(const char *path, const char *dest_file, lan_stream_state_t *state) {
-    return lanhttp_download(g_setting.jellyfin.host, g_setting.jellyfin.port, path, NULL, dest_file, state, true);
+    return lanhttp_download(g_setting.jellyfin.host, g_setting.jellyfin.port, path, NULL, dest_file, state);
 }
 
 void jf_playback_report(const char *item_id, const char *play_session,
