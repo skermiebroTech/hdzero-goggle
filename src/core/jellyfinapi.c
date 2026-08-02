@@ -1,6 +1,7 @@
 #include "jellyfinapi.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,12 @@
 #include "util/filesystem.h"
 
 #define JF_DISCOVER_PORT 7359
+// Discovery timing. The unicast sweep only runs when no broadcast answered,
+// and is paced because this radio drops frames under load.
+#define JF_BROADCAST_WAIT_MS 1500
+#define JF_SWEEP_WAIT_MS     1500
+#define JF_SWEEP_BURST       4
+#define JF_SWEEP_PAUSE_US    (20 * 1000)
 #define JF_CHUNK         100
 #define JF_TOKEN_FILE    "/mnt/extsd/jellyfintoken.txt"
 #define JF_CACHE_SD      "/mnt/extsd/plexcache"
@@ -260,55 +267,22 @@ static bool jf_local_ipv4(uint32_t *addr, uint32_t *mask) {
     return ok;
 }
 
-int jf_discover(plex_server_t *out, int max_out) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) {
-        return 0;
-    }
-    int on = 1;
-    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
-    struct timeval tv = {.tv_usec = 300 * 1000};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+static ssize_t jf_probe(int fd, struct sockaddr_in *dst, uint32_t addr_be) {
+    static const char msg[] = "who is JellyfinServer?";
+    dst->sin_addr.s_addr = addr_be;
+    return sendto(fd, msg, sizeof(msg) - 1, 0, (struct sockaddr *)dst, sizeof(*dst));
+}
 
-    const char *msg = "who is JellyfinServer?";
-    struct sockaddr_in dst = {
-        .sin_family = AF_INET,
-        .sin_port = htons(JF_DISCOVER_PORT),
-        .sin_addr.s_addr = htonl(INADDR_BROADCAST),
-    };
-    sendto(fd, msg, strlen(msg), 0, (struct sockaddr *)&dst, sizeof(dst));
-
-    // A server in a container commonly never sees a broadcast - the forwarded
-    // port answers unicast perfectly well while 255.255.255.255 reaches
-    // nothing. Ask the subnet broadcast too, then every host on the subnet
-    // directly, so those servers still turn up. Bounded to a /24 so this stays
-    // a couple of hundred small datagrams.
-    uint32_t local = 0, mask = 0;
-    if (jf_local_ipv4(&local, &mask)) {
-        dst.sin_addr.s_addr = htonl(local | ~mask);
-        sendto(fd, msg, strlen(msg), 0, (struct sockaddr *)&dst, sizeof(dst));
-
-        uint32_t const hosts = ~mask;
-        if (hosts > 0 && hosts <= 0xFF) {
-            uint32_t const network = local & mask;
-            for (uint32_t h = 1; h < hosts; h++) {
-                uint32_t const ip = network | h;
-                if (ip == local) {
-                    continue;
-                }
-                dst.sin_addr.s_addr = htonl(ip);
-                sendto(fd, msg, strlen(msg), 0, (struct sockaddr *)&dst, sizeof(dst));
-            }
-        }
-    }
-
-    int count = 0;
+// Drain replies for up to budget_ms, appending new servers after `count`.
+// Returns the new total.
+static int jf_collect(int fd, plex_server_t *out, int max_out, int count, long budget_ms) {
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
+
     for (;;) {
         clock_gettime(CLOCK_MONOTONIC, &now);
         long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
-        if (elapsed_ms > 1500 || count >= max_out) {
+        if (elapsed_ms > budget_ms || count >= max_out) {
             break;
         }
 
@@ -346,6 +320,60 @@ int jf_discover(plex_server_t *out, int max_out) {
             out[count++] = srv;
             LOGI("jellyfin: discovered %s at %s:%d", srv.name, srv.host, srv.port);
         }
+    }
+    return count;
+}
+
+int jf_discover(plex_server_t *out, int max_out) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return 0;
+    }
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
+    struct timeval tv = {.tv_usec = 300 * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in dst = {
+        .sin_family = AF_INET,
+        .sin_port = htons(JF_DISCOVER_PORT),
+        .sin_addr.s_addr = htonl(INADDR_BROADCAST),
+    };
+    jf_probe(fd, &dst, htonl(INADDR_BROADCAST));
+
+    uint32_t local = 0, mask = 0;
+    bool const have_local = jf_local_ipv4(&local, &mask);
+    if (have_local) {
+        // Some stacks answer the subnet broadcast but not 255.255.255.255
+        jf_probe(fd, &dst, htonl(local | ~mask));
+    }
+
+    int count = jf_collect(fd, out, max_out, 0, JF_BROADCAST_WAIT_MS);
+
+    // Only if nothing answered a broadcast: a server in a container commonly
+    // never sees one, while its forwarded port answers unicast perfectly well.
+    // Sweeping the subnet finds those, but it is a couple of hundred datagrams
+    // through a radio that drops frames under load, so it stays a fallback
+    // rather than something every scan pays for.
+    uint32_t const hosts = have_local ? ~mask : 0;
+    if (count == 0 && hosts > 0 && hosts <= 0xFF) {
+        uint32_t const network = local & mask;
+        int sent = 0;
+        for (uint32_t h = 1; h < hosts; h++) {
+            uint32_t const ip = network | h;
+            if (ip == local) {
+                continue;
+            }
+            if (jf_probe(fd, &dst, htonl(ip)) < 0 &&
+                (errno == ENOBUFS || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                usleep(JF_SWEEP_PAUSE_US); // driver queue full, let it drain
+            }
+            // Drip the probes out instead of blasting the subnet at once
+            if (++sent % JF_SWEEP_BURST == 0) {
+                usleep(JF_SWEEP_PAUSE_US);
+            }
+        }
+        count = jf_collect(fd, out, max_out, count, JF_SWEEP_WAIT_MS);
     }
 
     close(fd);
