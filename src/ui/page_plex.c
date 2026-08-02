@@ -94,6 +94,8 @@ static int plex_quality(void) {
 // one waits for the download to grow first, so this is a real ceiling on a
 // stream the player cannot make progress through, not a busy loop.
 #define PLEX_RECOVER_MAX_TRIES 12
+// Window to confirm signing out of a server, in ms
+#define PLEX_FORGET_CONFIRM_MS 5000
 
 typedef enum {
     PLEX_JOB_NONE = 0,
@@ -195,7 +197,8 @@ typedef struct {
     uint32_t buf_last_ms;
     long buf_rate;        // bytes/sec over the last sample window
     uint32_t buf_slow_ms;  // time spent below the playable-rate floor
-    uint32_t reopen_at_ms; // furthest position a premature-EOF recovery has run from
+    uint32_t forget_armed_ms; // first half of the two-step sign-out, 0 = not armed
+    uint32_t reopen_at_ms;    // furthest position a premature-EOF recovery has run from
     long recover_bytes;    // download frontier at the last recovery attempt
     int recover_tries;     // consecutive recoveries that have not advanced playback
 
@@ -636,7 +639,7 @@ static void plex_enter_state_common(void) {
 static void plex_state_no_wifi(void) {
     plex_enter_state_common();
     g_plex.state = PLEX_ST_NO_WIFI;
-    plex_set_header("Plex");
+    plex_set_header("Cinema");
     plex_show_status(_lang("WiFi is not connected.\nJoin your home network from the WiFi menu first."));
     plex_set_hint(_lang("Long press the Enter button to exit"));
 }
@@ -644,7 +647,7 @@ static void plex_state_no_wifi(void) {
 static void plex_state_setup(bool trigger_scan) {
     plex_enter_state_common();
     g_plex.state = PLEX_ST_SETUP;
-    plex_set_header(_lang("Plex - Select Server"));
+    plex_set_header(_lang("Cinema - Select Server"));
     plex_set_hint(_lang("Scroll to highlight, click to select. Long press the Enter button to exit"));
 
     char buf[128];
@@ -655,7 +658,7 @@ static void plex_state_setup(bool trigger_scan) {
                  g_plex.rows_servers[i].name, g_plex.rows_servers[i].host, g_plex.rows_servers[i].port);
         plex_row_set(row, buf);
     }
-    snprintf(buf, sizeof(buf), "> %s", _lang(trigger_scan ? "Scanning..." : "Scan again"));
+    snprintf(buf, sizeof(buf), "> %s", _lang(trigger_scan ? "Scanning for Jellyfin and Plex servers..." : "Scan again"));
     plex_row_set(row++, buf);
     snprintf(buf, sizeof(buf), "> %s", _lang("Enter server address manually"));
     plex_row_set(row++, buf);
@@ -766,7 +769,7 @@ static void plex_link_show_code(const char *code) {
 static void plex_state_error(const char *msg) {
     plex_enter_state_common();
     g_plex.state = PLEX_ST_ERROR;
-    plex_set_header("Plex");
+    plex_set_header("Cinema");
     plex_show_status(msg);
     char buf[96];
     snprintf(buf, sizeof(buf), "> %s", _lang("Retry"));
@@ -854,7 +857,7 @@ static void plex_state_browse(void) {
     g_plex.state = PLEX_ST_BROWSE;
     plex_set_hint(_lang(g_plex.in_series
                             ? "Click for details. Func button: back to the library. Long press the Enter button to exit"
-                            : "Click for details. Func button: Click to refresh, Hold to forget server. Long press the Enter button to exit"));
+                            : "Click for details. Func button: Click to refresh, Hold twice to sign out. Long press the Enter button to exit"));
     if (g_plex.cur_sel >= g_plex.movie_count) {
         g_plex.cur_sel = 0;
     }
@@ -1132,7 +1135,7 @@ static void plex_timer_cb(lv_timer_t *timer) {
     if (discover_done && g_plex.state == PLEX_ST_SETUP) {
         plex_state_setup(false);
         if (g_plex.rows_server_count == 0) {
-            plex_show_status(_lang("No Plex server found on this network.\nEnter the server address manually."));
+            plex_show_status(_lang("No Jellyfin or Plex server found on this network.\nEnter the server address manually."));
         }
     }
 
@@ -1168,7 +1171,9 @@ static void plex_timer_cb(lv_timer_t *timer) {
             break;
         default:
             free(movies);
-            plex_state_error(_lang("Could not reach the Plex server.\nCheck that it is running and on the same network."));
+            plex_state_error(backend_is_jf()
+                                 ? _lang("Could not reach the Jellyfin server.\nCheck that it is running and on the same network.")
+                                 : _lang("Could not reach the Plex server.\nCheck that it is running and on the same network."));
             break;
         }
         return;
@@ -1555,7 +1560,7 @@ static lv_obj_t *page_plex_create(lv_obj_t *parent, panel_arr_t *arr) {
     lv_obj_set_style_text_font(g_plex.header, UI_PAGE_TEXT_FONT, 0);
     lv_obj_set_style_text_color(g_plex.header, lv_color_hex(TEXT_COLOR_DEFAULT), 0);
     lv_obj_set_pos(g_plex.header, 10, 10);
-    lv_label_set_text(g_plex.header, "Plex");
+    lv_label_set_text(g_plex.header, "Cinema");
 
     g_plex.status = lv_label_create(cont);
     lv_obj_set_style_text_font(g_plex.status, UI_PAGE_TEXT_FONT, 0);
@@ -1717,15 +1722,29 @@ static void page_plex_on_right_button(bool is_short) {
                 plex_state_loading(); // refresh library
             }
         } else {
-            // Forget server + token (both backends), back to discovery
-            g_setting.plex.host[0] = '\0';
-            g_setting.plex.token[0] = '\0';
-            g_setting.plex.backend = MEDIA_BACKEND_PLEX;
-            plex_settings_save();
-            g_setting.jellyfin.host[0] = '\0';
-            g_setting.jellyfin.token[0] = '\0';
-            g_setting.jellyfin.user_id[0] = '\0';
-            jf_settings_save();
+            // Destructive, and the short press of this same button is just
+            // "refresh" - so ask before throwing the sign-in away. Holding
+            // again within the window confirms.
+            uint32_t const now = lv_tick_get();
+            if (g_plex.forget_armed_ms == 0 || now - g_plex.forget_armed_ms > PLEX_FORGET_CONFIRM_MS) {
+                g_plex.forget_armed_ms = now;
+                plex_show_status(_lang("Hold the Func button again to sign out of this server.\nYou will need the address and token to get back in."));
+                return;
+            }
+            g_plex.forget_armed_ms = 0;
+
+            // Only the backend in use: wiping the other one's sign-in too
+            // meant one accidental hold locked you out of both.
+            if (backend_is_jf()) {
+                g_setting.jellyfin.host[0] = '\0';
+                g_setting.jellyfin.token[0] = '\0';
+                g_setting.jellyfin.user_id[0] = '\0';
+                jf_settings_save();
+            } else {
+                g_setting.plex.host[0] = '\0';
+                g_setting.plex.token[0] = '\0';
+                plex_settings_save();
+            }
             free(g_plex.movies);
             g_plex.movies = NULL;
             g_plex.movie_count = 0;
@@ -1745,7 +1764,7 @@ static void page_plex_on_right_button(bool is_short) {
 }
 
 page_pack_t pp_plex = {
-    .name = "Plex",
+    .name = "Cinema",
     .create = page_plex_create,
     .enter = page_plex_enter,
     .exit = page_plex_exit,

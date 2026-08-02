@@ -9,6 +9,7 @@ extern "C" {
 
 #include <lvgl/lvgl.h>
 
+#include "core/dvr.h"
 #include "player/media.h"
 
 #define LV_COLOR_MAKE_32(a, r, g, b) \
@@ -19,6 +20,10 @@ extern "C" {
     }
 
 #define MAX_STARS 10
+
+// Matches the "DVR Playback" slider in the Audio menu - the in-player volume
+// control drives the same setting, so the two must agree on the range.
+#define PLAYER_VOLUME_MAX DVR_AUDIO_VOLUME_MAX
 
 typedef struct {
     lv_obj_t *_btn;

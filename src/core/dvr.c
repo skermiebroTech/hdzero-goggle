@@ -128,16 +128,45 @@ static int clamp_audio_volume(int volume) {
     return volume;
 }
 
-static int dvr_volume_to_hardware(int volume) {
-    static const int volume_table[] = {0, 26, 28, 29, 29, 30, 30, 31, 31};
+// Playback volume runs 0..DVR_AUDIO_VOLUME_MAX over the same span the old
+// 9-entry table covered - lineout 26..31 and DAC 134..160, i.e. -19.5dB to
+// unity - but interpolated, so the steps are both finer and evenly spaced.
+// The table it replaced jumped 8.3dB from its first step to its second and
+// then crawled 0.7dB near the top.
+static void dvr_volume_to_hardware(int volume, int *lineout, int *dac) {
+    if (volume <= 0) {
+        *lineout = 0;
+        *dac = 0;
+        return;
+    }
+    if (volume > DVR_AUDIO_VOLUME_MAX)
+        volume = DVR_AUDIO_VOLUME_MAX;
 
-    if (volume > 8)
-        volume = 8;
-    return volume_table[volume];
+    int const t = volume - 1;
+    int const span = DVR_AUDIO_VOLUME_MAX - 1;
+    *lineout = 26 + (t * 5 + span / 2) / span;
+    *dac = 134 + (t * 26 + span / 2) / span;
 }
 
 static int live_volume_to_lineout(int volume) {
     return (volume * 31 + 5) / 10;
+}
+
+// Extra digital gain applied on top of the volume setting. The DAC volume
+// control steps 0.75dB and reaches unity at 160, which is where the volume
+// table above tops out - everything past that is gain above unity, so quiet
+// material gets louder at the cost of clipping the loud parts. Opt-in only.
+static int g_dvr_audio_boost = 0;
+
+void dvr_set_dvr_audio_boost(int boost) {
+    if (boost < 0)
+        boost = 0;
+    if (boost > DVR_AUDIO_BOOST_MAX)
+        boost = DVR_AUDIO_BOOST_MAX;
+    g_dvr_audio_boost = boost;
+
+    // The gain rides on the DAC value the volume path computes, so re-apply
+    dvr_set_dvr_audio_volume(g_setting.record.dvr_audio_volume);
 }
 
 void dvr_set_dvr_audio_volume(int volume) {
@@ -145,19 +174,21 @@ void dvr_set_dvr_audio_volume(int volume) {
     int hardware_volume;
     int dac_volume;
 
-    volume = clamp_audio_volume(volume);
+    // Not clamp_audio_volume(): that caps at 10 for the live-video scale,
+    // which is a different range from playback's
+    if (volume < 0)
+        volume = 0;
+    if (volume > DVR_AUDIO_VOLUME_MAX)
+        volume = DVR_AUDIO_VOLUME_MAX;
 
-    hardware_volume = dvr_volume_to_hardware(volume);
-    if (volume == 0)
-        dac_volume = 0;
-    else if (volume == 4)
-        dac_volume = 153;
-    else if (volume == 6)
-        dac_volume = 157;
-    else if (volume == 7)
-        dac_volume = 158;
-    else
-        dac_volume = (hardware_volume * 160 + 15) / 31;
+    dvr_volume_to_hardware(volume, &hardware_volume, &dac_volume);
+
+    // Silence stays silent - boosting zero would be a surprise
+    if (dac_volume > 0 && g_dvr_audio_boost > 0) {
+        dac_volume += g_dvr_audio_boost * DVR_AUDIO_BOOST_STEP;
+        if (dac_volume > 255)
+            dac_volume = 255;
+    }
 
     snprintf(buf, sizeof(buf), "amixer cset name='lineout volume' %d", hardware_volume);
     system_exec(buf);

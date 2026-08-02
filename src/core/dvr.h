@@ -20,7 +20,18 @@ extern bool record_pending;
 
 void dvr_update_status();
 void dvr_select_audio_source(uint8_t audio_source);
+// Playback volume steps. Finer than the 0..8 scale this replaced, over the
+// same audible range; settings migrates old values onto it.
+#define DVR_AUDIO_VOLUME_MAX 16
+
+// Digital gain above unity for playback, in 3dB steps (the DAC control steps
+// 0.75dB). 0 is the normal ceiling; higher makes quiet material audible at the
+// cost of clipping loud passages, so it is opt-in from the player.
+#define DVR_AUDIO_BOOST_MAX  4
+#define DVR_AUDIO_BOOST_STEP 4 // register steps per boost level = 3dB
+
 void dvr_set_dvr_audio_volume(int volume);
+void dvr_set_dvr_audio_boost(int boost);
 void dvr_set_live_audio_volume(int volume);
 void dvr_set_mic_gain(int gain);
 void dvr_set_linein_gain(int gain);

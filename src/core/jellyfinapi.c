@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -234,6 +236,30 @@ static const char *json_array_next(const char *item) {
 /**
  * Discovery: Jellyfin answers a UDP broadcast with a small JSON blob.
  */
+// Read wlan0's address and netmask, the way page_wifi does. Returns false if
+// the interface has no address yet.
+static bool jf_local_ipv4(uint32_t *addr, uint32_t *mask) {
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (fd < 0) {
+        return false;
+    }
+
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "wlan0");
+
+    bool ok = false;
+    if (ioctl(fd, SIOCGIFADDR, &ifr) == 0) {
+        *addr = ntohl(((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr.s_addr);
+        if (ioctl(fd, SIOCGIFNETMASK, &ifr) == 0) {
+            *mask = ntohl(((struct sockaddr_in *)&ifr.ifr_netmask)->sin_addr.s_addr);
+            ok = true;
+        }
+    }
+    close(fd);
+    return ok;
+}
+
 int jf_discover(plex_server_t *out, int max_out) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
@@ -251,6 +277,30 @@ int jf_discover(plex_server_t *out, int max_out) {
         .sin_addr.s_addr = htonl(INADDR_BROADCAST),
     };
     sendto(fd, msg, strlen(msg), 0, (struct sockaddr *)&dst, sizeof(dst));
+
+    // A server in a container commonly never sees a broadcast - the forwarded
+    // port answers unicast perfectly well while 255.255.255.255 reaches
+    // nothing. Ask the subnet broadcast too, then every host on the subnet
+    // directly, so those servers still turn up. Bounded to a /24 so this stays
+    // a couple of hundred small datagrams.
+    uint32_t local = 0, mask = 0;
+    if (jf_local_ipv4(&local, &mask)) {
+        dst.sin_addr.s_addr = htonl(local | ~mask);
+        sendto(fd, msg, strlen(msg), 0, (struct sockaddr *)&dst, sizeof(dst));
+
+        uint32_t const hosts = ~mask;
+        if (hosts > 0 && hosts <= 0xFF) {
+            uint32_t const network = local & mask;
+            for (uint32_t h = 1; h < hosts; h++) {
+                uint32_t const ip = network | h;
+                if (ip == local) {
+                    continue;
+                }
+                dst.sin_addr.s_addr = htonl(ip);
+                sendto(fd, msg, strlen(msg), 0, (struct sockaddr *)&dst, sizeof(dst));
+            }
+        }
+    }
 
     int count = 0;
     struct timespec start, now;

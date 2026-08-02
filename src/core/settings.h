@@ -143,6 +143,7 @@ typedef struct {
     bool audio;
     setting_record_audio_source_t audio_source;
     int dvr_audio_volume;
+    int dvr_audio_boost; // extra digital gain above unity, see dvr_set_dvr_audio_boost
     int live_audio_volume;
     int mic_gain;
     int linein_gain;

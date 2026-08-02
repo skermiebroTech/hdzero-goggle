@@ -9,6 +9,7 @@
 
 #include "../conf/targets.h"
 
+#include "core/dvr.h"
 #include "core/self_test.h"
 #include "lang/language.h"
 #include "ui/page_common.h"
@@ -582,14 +583,25 @@ void settings_load(void) {
     g_setting.record.audio = settings_get_bool("record", "audio", g_setting_defaults.record.audio);
     g_setting.record.audio_source = ini_getl("record", "audio_source", g_setting_defaults.record.audio_source, SETTING_INI);
     audio_volume = ini_getl("record", "audio_volume", 31, SETTING_INI);
-    dvr_audio_volume = ini_getl("record", "dvr_audio_volume_v2", -1, SETTING_INI);
-    if (dvr_audio_volume < 0)
-        dvr_audio_volume = settings_migrate_dvr_audio_volume(ini_getl("record", "dvr_audio_volume", audio_volume, SETTING_INI));
+    dvr_audio_volume = ini_getl("record", "dvr_audio_volume_v3", -1, SETTING_INI);
+    if (dvr_audio_volume < 0) {
+        // v2 was a 0..8 scale over the same audible range; spread it onto the
+        // finer one, keeping both endpoints exactly where they were
+        int v2 = ini_getl("record", "dvr_audio_volume_v2", -1, SETTING_INI);
+        if (v2 < 0)
+            v2 = settings_migrate_dvr_audio_volume(ini_getl("record", "dvr_audio_volume", audio_volume, SETTING_INI));
+        dvr_audio_volume = v2 <= 0 ? 0 : 1 + ((v2 - 1) * (DVR_AUDIO_VOLUME_MAX - 1) + 3) / 7;
+    }
     g_setting.record.dvr_audio_volume = dvr_audio_volume;
     if (g_setting.record.dvr_audio_volume < 0)
         g_setting.record.dvr_audio_volume = 0;
-    else if (g_setting.record.dvr_audio_volume > 8)
-        g_setting.record.dvr_audio_volume = 8;
+    else if (g_setting.record.dvr_audio_volume > DVR_AUDIO_VOLUME_MAX)
+        g_setting.record.dvr_audio_volume = DVR_AUDIO_VOLUME_MAX;
+    g_setting.record.dvr_audio_boost = ini_getl("record", "dvr_audio_boost", 0, SETTING_INI);
+    if (g_setting.record.dvr_audio_boost < 0)
+        g_setting.record.dvr_audio_boost = 0;
+    else if (g_setting.record.dvr_audio_boost > DVR_AUDIO_BOOST_MAX)
+        g_setting.record.dvr_audio_boost = DVR_AUDIO_BOOST_MAX;
     g_setting.record.live_audio_volume = ini_getl("record", "live_audio_volume", audio_volume, SETTING_INI);
     if (g_setting.record.live_audio_volume > 10)
         g_setting.record.live_audio_volume = (g_setting.record.live_audio_volume - 25) * 10 / 6;

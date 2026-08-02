@@ -20,7 +20,7 @@
 #include "wav_test.h"
 
 #define AUDIO_VOLUME_MIN 0
-#define DVR_AUDIO_VOLUME_MAX 8
+// Range comes from dvr.h so the slider and the in-player control agree
 #define LIVE_AUDIO_VOLUME_MAX 10
 #define RECORD_GAIN_MAX 7
 #define AUDIO_TEST_SAMPLE "/mnt/app/app/audio/dvr_playback_volume_test.wav"
@@ -378,7 +378,7 @@ static void page_audio_exit_slider() {
 
     if (selected_slider_changed) {
         if (selected_slider_row == ROW_DVR_AUDIO_VOLUME) {
-            ini_putl("record", "dvr_audio_volume_v2", g_setting.record.dvr_audio_volume, SETTING_INI);
+            ini_putl("record", "dvr_audio_volume_v3", g_setting.record.dvr_audio_volume, SETTING_INI);
         } else if (selected_slider_row == ROW_LIVE_AUDIO_VOLUME) {
             ini_putl("record", "live_audio_volume", g_setting.record.live_audio_volume, SETTING_INI);
             dvr_set_live_audio_volume(g_setting.record.live_audio_volume);
